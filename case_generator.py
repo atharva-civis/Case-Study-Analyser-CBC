@@ -1242,6 +1242,67 @@ def _assemble_full_draft(case_type, draft_sections):
     return "\n\n".join(parts)
 
 
+def _as_text(value):
+    if value is None:
+        return ""
+    if isinstance(value, (list, tuple)):
+        return "; ".join(_as_text(v) for v in value if v is not None)
+    if isinstance(value, dict):
+        return "; ".join(f"{k}: {_as_text(v)}" for k, v in value.items())
+    return str(value)
+
+
+def normalize_compliance(comp):
+    """Coerce a compliance payload into the shape the UI and exports expect.
+
+    The model sometimes returns footnotes/abbreviations/findings as plain
+    strings or with list-valued fields; downstream code calls ``.get`` and
+    ``.strip`` on them, which raised "'str' object has no attribute 'get'".
+    Also repairs drafts saved before this normalisation existed.
+    """
+    if not isinstance(comp, dict):
+        return {}
+    out = dict(comp)
+
+    finding_keys = ("type", "section", "original_text", "suggestion", "severity", "explanation")
+    findings = []
+    for f in comp.get("findings") or []:
+        if isinstance(f, dict):
+            findings.append({**f, **{k: _as_text(f.get(k)) for k in finding_keys}})
+        elif f:
+            findings.append({"type": "Other", "section": "Whole document", "original_text": "",
+                             "suggestion": "", "severity": "Low", "explanation": _as_text(f)})
+    out["findings"] = findings
+
+    abbreviations = []
+    for a in comp.get("abbreviations") or []:
+        if isinstance(a, dict):
+            abbreviations.append({k: _as_text(v) for k, v in a.items()})
+        elif a:
+            abbreviations.append({"term": _as_text(a), "abbreviation": "", "occurrences": "", "action": ""})
+    out["abbreviations"] = abbreviations
+
+    footnotes = []
+    for fn in comp.get("footnotes") or []:
+        if isinstance(fn, dict):
+            footnotes.append({"term": _as_text(fn.get("term")),
+                              "footnote_text": _as_text(fn.get("footnote_text") or fn.get("text"))})
+        elif fn:
+            text = _as_text(fn)
+            term, sep, body = text.partition(":")
+            footnotes.append({"term": term.strip(), "footnote_text": body.strip()} if sep and body.strip()
+                             else {"term": "", "footnote_text": text})
+    out["footnotes"] = footnotes
+
+    out["references"] = [_as_text(r) for r in (comp.get("references") or []) if r]
+    for key in ("word_count", "target"):
+        try:
+            out[key] = int(comp.get(key) or 0)
+        except (TypeError, ValueError):
+            out[key] = 0
+    return out
+
+
 def run_compliance_passes(case_type, draft_sections, intake_metadata, sources):
     """Run the cross-cutting style/structure/sensitivity/word-count passes
     described in Prompt Groups 4-9 and return a unified findings list."""
@@ -1426,8 +1487,11 @@ Return JSON:
             abbreviations = abbrev_res.get("abbreviations", []) or []
             footnotes = abbrev_res.get("footnotes", []) or []
             references = abbrev_res.get("references", []) or []
-        except Exception:
-            pass
+        except Exception as e:
+            findings.append({"type": "Other", "section": "Whole document",
+                             "original_text": "", "suggestion": "",
+                             "severity": "Low",
+                             "explanation": f"Abbreviations/footnotes pass error: {e}"})
 
     # Word count finding (Prompt 9.1)
     if target:
@@ -1458,14 +1522,14 @@ Return JSON:
                 "explanation": f"Draft is {pct:.1f}% {direction} the target word count.",
             })
 
-    return {
+    return normalize_compliance({
         "findings": findings,
         "word_count": word_count,
         "target": target,
         "abbreviations": abbreviations,
         "footnotes": footnotes,
         "references": references,
-    }
+    })
 
 
 # ---------------------------------------------------------------------------
@@ -1730,6 +1794,7 @@ def build_case_docx(case_type, intake_metadata, draft_sections, compliance=None)
             doc.add_paragraph("")
 
     # Footnote suggestions
+    compliance = normalize_compliance(compliance)
     if compliance and compliance.get("footnotes"):
         doc.add_page_break()
         _add_heading(doc, "Footnotes (Suggested)", level=1, color=blue)
@@ -1963,6 +2028,7 @@ def build_case_pdf(case_type, intake_metadata, draft_sections, compliance=None):
             write_section_body(_strip_inline_markers(sec["text"]))
             pdf.ln(4)
 
+    compliance = normalize_compliance(compliance)
     if compliance and compliance.get("footnotes"):
         pdf.add_page()
         pdf.set_font("Helvetica", "B", 14)

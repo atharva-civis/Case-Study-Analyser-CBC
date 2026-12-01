@@ -26,6 +26,7 @@ from case_generator import (
     build_case_txt,
     build_teaching_note_docx,
     apply_compliance_fixes,
+    normalize_compliance,
     map_kcm_competencies,
     GeneratorAPIError,
 )
@@ -2083,7 +2084,9 @@ elif st.session_state.get("active_tool") == "generator" and st.session_state.log
                     st.error(f"Compliance review failed unexpectedly: {e}")
                     st.stop()
 
-        comp = st.session_state.gen_compliance or {}
+        comp = normalize_compliance(st.session_state.gen_compliance or {})
+        if st.session_state.gen_compliance:
+            st.session_state.gen_compliance = comp
         m_cols = st.columns(3)
         m_cols[0].metric("Word count", f"{comp.get('word_count', 0):,}")
         m_cols[1].metric("Target", f"{comp.get('target', 0):,}")
